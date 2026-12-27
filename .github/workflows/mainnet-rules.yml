@@ -1,0 +1,48 @@
+name: mainnet rules
+on:
+  push:
+    branches: [mainnet-rules]
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lean
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+      - name: Examples
+        run: |
+          mkdir -p build out
+          for p in Noop:noop Counter:counter Vault:vault HashCheck:hashcheck Amm:amm Lending:lending DutchAuction:dutch_auction BondingCurve:bonding_curve CompilerRegression:compiler_regression; do
+            lake exe lean-svm build Examples.${p%%:*} Examples.${p%%:*}.entrypoint -o build/${p##*:}.so
+          done
+          lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.keccak256Entry -o build/keccak256.so --certify
+          lake exe lean-svm build Examples.PdaReturnData Examples.PdaReturnData.entrypoint -o build/pda_return_data.so --certify
+          lake env lean --run scripts/gen_keccak_vectors.lean > build/keccak_vectors.txt
+      - name: Main runner on both
+        run: |
+          cp -R svm-runner svm-runner-184
+          cp svm-runner-184/Cargo.lock.184 svm-runner-184/Cargo.lock
+          sed -i 's/litesvm = "0.18.2"/litesvm = "=0.18.4"/' svm-runner-184/Cargo.toml
+          for d in svm-runner svm-runner-184; do cargo run --manifest-path $d/Cargo.toml > out/$d.main.txt 2>&1 || true; tail -5 out/$d.main.txt; done
+      - name: Save the first results
+        run: &save |
+          git config user.name ci; git config user.email ci@users.noreply.github.com
+          rm -rf /tmp/r && mkdir /tmp/r && cp -R out /tmp/r/ && cp build/*.so /tmp/r/ && cd /tmp/r && git init -q -b results && git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm results
+          git push -qf https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git results
+      - name: All the proofs and modules
+        continue-on-error: true
+        run: lake build
+      - name: Test files on both
+        run: |
+          for d in svm-runner svm-runner-184; do for t in $d/tests/*.rs; do n=$(basename $t .rs)
+            timeout 1500 cargo test --manifest-path $d/Cargo.toml --test $n > out/$d.$n.txt 2>&1 || true; grep '^test result' out/$d.$n.txt | sed "s/^/$d $n /" || echo "$d $n no result"
+          done; done
+      - name: Save all results
+        if: always()
+        run: *save
